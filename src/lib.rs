@@ -15,7 +15,6 @@
 //! Env: `SIGMAOS_GENERATOR_DIRS` overrides discovery dirs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -238,30 +237,43 @@ pub fn scan_generated_output(root: &Path) -> Vec<GeneratedEntry> {
         return out;
     };
     for e in rd.flatten() {
-        let unit_dir = e.path();
-        if !unit_dir.is_dir() {
-            continue;
-        }
-        let Some(unit) = unit_dir.file_name().and_then(OsStr::to_str) else {
+        let p = e.path();
+        let Some(name) = e.file_name().to_str().map(String::from) else {
             continue;
         };
-        let Ok(subs) = std::fs::read_dir(&unit_dir) else {
-            continue;
-        };
-        for kind_dir in subs.flatten() {
-            let kname = kind_dir.file_name().to_string_lossy().to_string();
-            let Ok(links) = std::fs::read_dir(kind_dir.path()) else {
+        if p.is_dir() {
+            // `<unit>.<kind>` directory of dependency symlinks.
+            let Some((unit, kind)) = name.rsplit_once('.') else {
+                continue;
+            };
+            if !matches!(
+                kind,
+                "wants" | "requires" | "after" | "before" | "upholds" | "conflicts"
+            ) {
+                continue;
+            }
+            let unit = unit.to_string();
+            let kind = kind.to_string();
+            let Ok(links) = std::fs::read_dir(&p) else {
                 continue;
             };
             for l in links.flatten() {
                 let target = std::fs::read_link(l.path()).unwrap_or_default();
                 out.push(GeneratedEntry {
-                    kind: kname.clone(),
-                    unit: unit.to_string(),
+                    kind: kind.clone(),
+                    unit: unit.clone(),
                     link_name: l.file_name().to_string_lossy().to_string(),
                     target,
                 });
             }
+        } else if p.is_file() {
+            // Standalone generated unit file.
+            out.push(GeneratedEntry {
+                kind: "file".into(),
+                unit: String::new(),
+                link_name: name,
+                target: p,
+            });
         }
     }
     out
