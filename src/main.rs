@@ -1,164 +1,132 @@
-//! SigmaOS-systemd-generator — CLI over the persistent generator store.
+//! SigmaOS-systemd-generator — generator framework CLI.
 //!
 //! Commands:
-//!   generator add <id> <name> [kind] [detail]
-//!   generator list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   list                 discovered generator executables
+//!   parse <file|->       parse generator stdout into dep edges
+//!   run [phase]          run normal generators, show dep counts
+//!   output [dir]         scan /run/systemd/generator* output tree
+//!   cycle                ordering-cycle check on generated edges
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_GENERATOR_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-generator.db`.
+//! Env: SIGMAOS_GENERATOR_DIRS.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use systemd_generator::{Event, Generator, SystemdGenerator};
+use systemd_generator::{
+    discover_generators, find_cycle, ordering_edges, parse_generator_output, run_all_normal,
+    scan_generated_output,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-systemd-generator: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-generator [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 generator add <id> <name> [kind] [detail]\n\
-         \x20 generator list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_GENERATOR_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-generator.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-generator.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-generator.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-systemd-generator <list|parse|run|output|cycle> ...");
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match SystemdGenerator::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "generator" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_generator(Generator {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
+    match cmd.as_str() {
+        "list" => {
+            let gens = discover_generators();
+            if gens.is_empty() {
+                println!("no generators found");
+            }
+            for g in gens {
+                println!("{:<8} {}", g.phase, g.path.display());
+            }
+            ExitCode::SUCCESS
+        }
+        "parse" => {
+            let Some(src) = args.get(1) else {
+                return usage();
+            };
+            let text = if src == "-" {
+                let mut s = String::new();
+                use std::io::Read;
+                if std::io::stdin().read_to_string(&mut s).is_err() {
+                    return fail("stdin read failed");
+                }
+                s
+            } else {
+                match std::fs::read_to_string(src) {
+                    Ok(t) => t,
                     Err(e) => return fail(e),
                 }
+            };
+            let deps = parse_generator_output(&text);
+            for d in &deps {
+                println!("{} {} {}", d.unit, d.kind.suffix(), d.dep);
             }
-            Some("list") => {
-                for it in store.generators() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            eprintln!("{} dep edges", deps.len());
+            ExitCode::SUCCESS
+        }
+        "run" => match run_all_normal(&[]) {
+            Ok(results) => {
+                let mut total = 0;
+                for (gen, deps) in &results {
+                    println!("{}: {} dep edges", gen.path.display(), deps.len());
+                    total += deps.len();
                 }
+                eprintln!("total: {total} edges from {} generators", results.len());
+                ExitCode::SUCCESS
             }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "output" => {
+            let dirs: Vec<String> = if args.len() > 1 {
+                args[1..].to_vec()
+            } else {
+                vec![
+                    "/run/systemd/generator".into(),
+                    "/run/systemd/generator.early".into(),
+                    "/run/systemd/generator.late".into(),
+                ]
+            };
+            for d in dirs {
+                let entries = scan_generated_output(Path::new(&d));
+                println!("== {d}: {} entries", entries.len());
+                for e in entries.iter().take(20) {
+                    println!(
+                        "  {:<28} {:<12} {} -> {:?}",
+                        e.unit, e.kind, e.link_name, e.target
+                    );
+                }
+                if entries.len() > 20 {
+                    println!("  ... {} more", entries.len() - 20);
                 }
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+            ExitCode::SUCCESS
+        }
+        "cycle" => {
+            // Build graph from parsed generator output on stdin.
+            let mut s = String::new();
+            use std::io::Read;
+            if std::io::stdin().read_to_string(&mut s).is_err() {
+                return fail("stdin read failed");
+            }
+            let deps = parse_generator_output(&s);
+            let g = ordering_edges(&deps);
+            match find_cycle(&g) {
+                Some(c) => {
+                    println!("ordering cycle detected:");
+                    for u in &c {
+                        println!("  {u}");
+                    }
+                    ExitCode::from(1)
+                }
+                None => {
+                    println!("no ordering cycle ({} units)", g.len());
+                    ExitCode::SUCCESS
                 }
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("generators: {}", store.generator_count());
-            println!("events: {}", store.event_count());
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
