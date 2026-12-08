@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-systemd-generator — generator framework CLI.
 //!
 //! Commands:
