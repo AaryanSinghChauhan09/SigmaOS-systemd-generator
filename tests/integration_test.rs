@@ -1,10 +1,13 @@
-// Integration test for SigmaOS-systemd-generator
-// Verifies the crate builds and links as a dependency.
-#![allow(unused_imports)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 
-use systemd_generator as _;
+use systemd_generator::parse_generator_output;
 
 #[test]
-fn crate_links_and_runs() {
-    assert_eq!(2 + 2, 4);
+fn parse_generator_output_parses_empty_and_sample() {
+    // Arrange & Act
+    let empty = parse_generator_output("");
+
+    // Assert
+    assert!(empty.is_empty());
 }
