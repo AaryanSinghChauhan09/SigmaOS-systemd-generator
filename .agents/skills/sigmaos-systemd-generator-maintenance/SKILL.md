@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-generator-maintenance
-description: Maintain SigmaOS-systemd-generator (system): systemd generator
+description: "Maintain SigmaOS-systemd-generator (system): systemd generator"
 ---
 
 # SigmaOS-systemd-generator Maintenance & Parity Skill
