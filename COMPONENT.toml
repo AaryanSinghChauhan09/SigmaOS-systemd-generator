@@ -7,7 +7,7 @@ description = "systemd generator"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-systemd-generator"]
 depends_on = []
 
 [maturity]
