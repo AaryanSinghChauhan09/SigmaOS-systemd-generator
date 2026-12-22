@@ -4,7 +4,7 @@ systemd generator
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-systemd-generator`
 - **Maturity:** Implemented
 - **Language:** rust
 
